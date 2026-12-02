@@ -64,6 +64,7 @@ object UsbFlasher {
     private const val CMD_FLASH_END: Byte = 0x04
     private const val CMD_SYNC: Byte = 0x08
     private const val CMD_READ_REG: Byte = 0x0A
+    private const val CMD_SPI_ATTACH: Byte = 0x0D
     private const val CMD_GET_SECURITY_INFO: Byte = 0x14
 
     // Espressif's VID for the ESP32-S3 (and S2/C3/C6/H2) built-in USB-JTAG-serial
@@ -129,7 +130,7 @@ object UsbFlasher {
                 try { readSlipFrame(port, 100) } catch (_: Throwable) {}
                 try {
                     sendCommand(port, CMD_GET_SECURITY_INFO, byteArrayOf(), 0)
-                    val response = readResponse(port, CMD_GET_SECURITY_INFO, 1000)
+                    val response = readResponse(port, CMD_GET_SECURITY_INFO, 1000, statusBytes = 4)
                     // Header is 8 bytes. Security info has flags (4), flash
                     // crypt count (1), key purposes (7), then chip ID (4).
                     if (response.size >= 24 && readU32LE(response, 20) == 9) {
@@ -141,7 +142,7 @@ object UsbFlasher {
                 try {
                     val address = ByteArrayOutputStream().apply { writeU32LE(0x40001000) }.toByteArray()
                     sendCommand(port, CMD_READ_REG, address, 0)
-                    val response = readResponse(port, CMD_READ_REG, 1000)
+                    val response = readResponse(port, CMD_READ_REG, 1000, statusBytes = 2)
                     if (readU32LE(response, 4) == 0xFFF0C101.toInt()) {
                         return@withContext ChipDetection.Found(McuTarget.ESP8266_NODEMCU)
                     }
@@ -303,6 +304,12 @@ object UsbFlasher {
             try { readSlipFrame(port, 100) } catch (_: Throwable) {}
             try { readSlipFrame(port, 100) } catch (_: Throwable) {}
 
+            val statusBytes = romStatusBytes(target)
+            if (needsSpiAttach(target)) {
+                onLog("SPI_ATTACH ...")
+                command(port, CMD_SPI_ATTACH, buildSpiAttachPayload(), 0, timeoutMs = 3_000, statusBytes = statusBytes)
+            }
+
             var bytesDone = 0L
             var totalBlocks = 0
             for (blob in plan) {
@@ -311,13 +318,8 @@ object UsbFlasher {
                 val eraseSize = data.size
                 onLog("FLASH_BEGIN ${blob.name}: $numBlocks blocks @ 0x${Integer.toHexString(blob.offset)}")
 
-                val beginPayload = ByteArrayOutputStream().apply {
-                    writeU32LE(eraseSize)
-                    writeU32LE(numBlocks)
-                    writeU32LE(BLOCK_SIZE)
-                    writeU32LE(blob.offset)
-                }.toByteArray()
-                command(port, CMD_FLASH_BEGIN, beginPayload, 0, timeoutMs = 10_000)
+                val beginPayload = buildFlashBeginPayload(target, eraseSize, numBlocks, BLOCK_SIZE, blob.offset)
+                command(port, CMD_FLASH_BEGIN, beginPayload, 0, timeoutMs = 30_000, statusBytes = statusBytes)
 
                 for (seq in 0 until numBlocks) {
                     val start = seq * BLOCK_SIZE
@@ -333,7 +335,7 @@ object UsbFlasher {
                         write(chunk)
                     }.toByteArray()
                     val checksum = checksum(chunk)
-                    command(port, CMD_FLASH_DATA, payload, checksum, timeoutMs = 3_000)
+                    command(port, CMD_FLASH_DATA, payload, checksum, timeoutMs = 5_000, statusBytes = statusBytes)
                     onProgress(bytesDone + end, totalBytes)
                 }
                 bytesDone += data.size
@@ -341,11 +343,22 @@ object UsbFlasher {
             }
 
             onLog("FLASH_END, rebooting ...")
-            val endPayload = ByteArrayOutputStream().apply { writeU32LE(0) }.toByteArray()
+            // On native USB-Serial-JTAG (ESP32-S3), software reboot via FLASH_END(0)
+            // can remain latched in download mode; finish with flag=1 and pulse RTS.
+            val endFlag = if (nativeUsbJtag) 1 else 0
+            val endPayload = ByteArrayOutputStream().apply { writeU32LE(endFlag) }.toByteArray()
             try {
-                command(port, CMD_FLASH_END, endPayload, 0, timeoutMs = 3_000)
+                command(port, CMD_FLASH_END, endPayload, 0, timeoutMs = 3_000, statusBytes = statusBytes)
             } catch (_: Throwable) {
                 // Some ROMs reset before responding — treat as success
+            }
+            if (nativeUsbJtag) {
+                try {
+                    port.dtr = false
+                    port.rts = true
+                    delay(100)
+                    port.rts = false
+                } catch (_: Throwable) {}
             }
 
             FlashResult.Ok(bytesDone, totalBlocks)
@@ -416,23 +429,53 @@ object UsbFlasher {
 
     private suspend fun s3UsbJtagReset(port: UsbSerialPort) {
         // ESP32-S3 (and S2/C3/C6/H2) native USB-JTAG-serial reset.
-        //
-        // On native USB CDC, DTR/RTS are routed through the chip's built-in
-        // USB-serial-JTAG peripheral, which inverts the polarity vs the
-        // CP2102 wiring: DTR *low* holds IO0 low, RTS *low* holds EN low.
-        // Also, a stray DTR=low at open can latch the chip in download mode
-        // forever, so the sequence resets both lines to high first.
-        //
-        // Mirrors esptool.py's HardReset.usb_jtag_serial_reset.
-        port.dtr = false; port.rts = false   // IO0=HIGH, EN=HIGH (idle)
+        // Mirrors esptool.py's USBJTAGSerialReset: idle -> DTR=1 (arm IO0 low)
+        // -> RTS=1, DTR=0 (pulse reset while IO0 latched) -> idle (bootROM).
+        port.rts = false; port.dtr = false   // Idle
         delay(100)
-        port.dtr = true;  port.rts = false   // IO0=LOW  (will stay low across reset)
-        port.dtr = false; port.rts = true    // IO0=HIGH, EN=LOW  (begin reset)
+        port.dtr = true;  port.rts = false   // Set IO0 = LOW
         delay(100)
-        port.dtr = true;  port.rts = false   // IO0=LOW,  EN=HIGH (exit reset with IO0 held low -> bootROM)
+        port.rts = true;  port.dtr = false   // Reset with IO0 latched low
+        port.rts = true
         delay(100)
-        port.dtr = false                      // release IO0
+        port.dtr = false; port.rts = false   // Release reset -> bootROM download mode
+        delay(100)
         try { port.purgeHwBuffers(true, true) } catch (_: UnsupportedOperationException) {}
+    }
+
+    internal fun romStatusBytes(target: McuTarget): Int = when (target) {
+        McuTarget.ESP8266_NODEMCU -> 2
+        McuTarget.ESP32_S3, McuTarget.ESP32_CAM -> 4
+    }
+
+    internal fun needsSpiAttach(target: McuTarget): Boolean =
+        target == McuTarget.ESP32_S3 || target == McuTarget.ESP32_CAM
+
+    internal fun buildSpiAttachPayload(): ByteArray = ByteArray(8)
+
+    internal fun buildFlashBeginPayload(
+        target: McuTarget,
+        eraseSize: Int,
+        numBlocks: Int,
+        blockSize: Int,
+        offset: Int,
+    ): ByteArray = ByteArrayOutputStream().apply {
+        writeU32LE(eraseSize)
+        writeU32LE(numBlocks)
+        writeU32LE(blockSize)
+        writeU32LE(offset)
+        // ESP32-S3 ROM (non-stub) requires a 5th word (encrypted = 0).
+        if (target == McuTarget.ESP32_S3) writeU32LE(0)
+    }.toByteArray()
+
+    internal fun parseResponseStatus(frame: ByteArray, statusBytes: Int): Pair<Int, Int>? {
+        val minLen = 8 + statusBytes.coerceAtLeast(2)
+        if (frame.size < minLen) return null
+        val statusOffset = if (statusBytes <= 0) 8 else frame.size - statusBytes
+        if (statusOffset < 8 || statusOffset + 1 >= frame.size) return null
+        val status = frame[statusOffset].toInt() and 0xFF
+        val error = frame[statusOffset + 1].toInt() and 0xFF
+        return status to error
     }
 
     private fun trySync(port: UsbSerialPort): Boolean {
@@ -441,7 +484,7 @@ object UsbFlasher {
         for (i in 4 until 36) payload[i] = 0x55
         return try {
             sendCommand(port, CMD_SYNC, payload, 0)
-            readResponse(port, CMD_SYNC, 500)
+            readResponse(port, CMD_SYNC, 500, statusBytes = 0)
             true
         } catch (_: Throwable) {
             false
@@ -449,10 +492,10 @@ object UsbFlasher {
     }
 
     private fun command(
-        port: UsbSerialPort, cmd: Byte, payload: ByteArray, checksum: Int, timeoutMs: Int,
+        port: UsbSerialPort, cmd: Byte, payload: ByteArray, checksum: Int, timeoutMs: Int, statusBytes: Int = 2,
     ) {
         sendCommand(port, cmd, payload, checksum)
-        readResponse(port, cmd, timeoutMs)
+        readResponse(port, cmd, timeoutMs, statusBytes)
     }
 
     private fun sendCommand(port: UsbSerialPort, cmd: Byte, payload: ByteArray, checksum: Int) {
@@ -467,17 +510,21 @@ object UsbFlasher {
         port.write(encoded, 2000)
     }
 
-    private fun readResponse(port: UsbSerialPort, expectedCmd: Byte, timeoutMs: Int): ByteArray {
+    private fun readResponse(
+        port: UsbSerialPort,
+        expectedCmd: Byte,
+        timeoutMs: Int,
+        statusBytes: Int = 2,
+    ): ByteArray {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val frame = readSlipFrame(port, (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(1))
                 ?: continue
-            if (frame.size < 10) continue
+            if (frame.size < 8 + statusBytes.coerceAtLeast(2)) continue
             if (frame[0].toInt() != 0x01) continue
             if (frame[1] != expectedCmd) continue
-            val status = frame[frame.size - 2].toInt() and 0xFF
-            val error = frame[frame.size - 1].toInt() and 0xFF
-            if (status != 0) throw RuntimeException("cmd 0x${hex2(expectedCmd.toInt())} failed status=$status err=$error")
+            val (status, error) = parseResponseStatus(frame, statusBytes) ?: continue
+            if (status != 0) throw RuntimeException("cmd 0x${hex2(expectedCmd.toInt())} failed status=$status err=0x${hex2(error)}")
             return frame
         }
         throw RuntimeException("timeout waiting for response to cmd 0x${hex2(expectedCmd.toInt())}")

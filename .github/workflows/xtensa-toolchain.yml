@@ -99,10 +99,23 @@ jobs:
         # target libraries (newlib) that the Canadian stage will reuse.
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/phase-a" && cd "$RUNNER_TEMP/phase-a"
+          mkdir -p "$RUNNER_TEMP/phase-a" "$HOME/src" && cd "$RUNNER_TEMP/phase-a"
           ct-ng xtensa-lx106-elf
-          # Point install prefix somewhere writable
+          # Pre-fetch isl/cloog tarballs from gcc.gnu.org because the legacy
+          # gforge.inria.fr URLs hardcoded in esp8266-1.22.x-rel are defunct.
+          mkdir -p .build/tarballs
+          for pkg in isl cloog; do
+            ver="$(sed -n "s/^CT_${pkg^^}_VERSION=\"\(.*\)\"/\1/p" .config || true)"
+            if [ -n "$ver" ] && [ ! -f "$HOME/src/${pkg}-${ver}.tar.bz2" ] && [ ! -f "$HOME/src/${pkg}-${ver}.tar.gz" ]; then
+              wget -q "https://gcc.gnu.org/pub/gcc/infrastructure/${pkg}-${ver}.tar.bz2" -O "$HOME/src/${pkg}-${ver}.tar.bz2" \
+                || wget -q "https://gcc.gnu.org/pub/gcc/infrastructure/${pkg}-${ver}.tar.gz" -O "$HOME/src/${pkg}-${ver}.tar.gz" \
+                || rm -f "$HOME/src/${pkg}-${ver}.tar.bz2" "$HOME/src/${pkg}-${ver}.tar.gz"
+            fi
+            cp -f "$HOME/src/${pkg}-${ver}".tar.* .build/tarballs/ 2>/dev/null || true
+          done
+          # Point install prefix and local tarballs dir somewhere writable
           sed -i 's|^CT_PREFIX_DIR=.*|CT_PREFIX_DIR="${HOME}/x-tools/${CT_TARGET}"|' .config
+          sed -i 's|^# CT_LOCAL_TARBALLS_DIR is not set|CT_LOCAL_TARBALLS_DIR="${HOME}/src"|; s|^CT_LOCAL_TARBALLS_DIR=.*|CT_LOCAL_TARBALLS_DIR="${HOME}/src"|' .config
           sed -i 's|^# CT_LOG_PROGRESS_BAR is not set.*|CT_LOG_PROGRESS_BAR=n|' .config || true
           ct-ng build.$(nproc) || (tail -n 200 build.log; exit 1)
           echo "PHASE_A_PREFIX=$HOME/x-tools/xtensa-lx106-elf" >> "$GITHUB_ENV"
